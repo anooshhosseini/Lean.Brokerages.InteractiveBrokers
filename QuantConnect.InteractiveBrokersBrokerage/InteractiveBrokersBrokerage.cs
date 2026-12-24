@@ -3555,6 +3555,12 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
                 }
             }
 
+            if (!string.IsNullOrWhiteSpace(orderProperties?.AlgoStrategy))
+            {
+                ibOrder.AlgoStrategy = orderProperties.AlgoStrategy;
+                ibOrder.AlgoParams = (orderProperties.AlgoParameters ?? new()).Select(x => new TagValue(x.Key, x.Value)).ToList();
+            }
+
             // contingent orders update: IB expects back the parent id and OCA group it reports for the order
             if (_contingentOrderAttributes.TryGetValue(ibOrderId, out var contingentOrderAttributes))
             {
@@ -3611,7 +3617,14 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
                     result.Add(leanOrder);
                 }
             }
-            else if (TryConvertOrder(ibOrder.Tif, ibOrder.GoodTillDate, ibOrder.OrderId, ibOrder.AuxPrice, ConvertOrderType(ibOrder), quantity,
+            else if (!TryConvertOrderType(ibOrder, out var orderType))
+            {
+                // placed in TWS: it must not stop the algorithm from starting
+                OnMessage(new BrokerageMessageEvent(BrokerageMessageType.Warning, "UnsupportedOpenOrder",
+                    $"Ignoring open order {ibOrder.OrderId}: {ibOrder.Action} {ibOrder.TotalQuantity.ToStringInvariant()} {contract.Symbol} has the order type " +
+                    $"'{ibOrder.OrderType}', which Lean does not support. It stays open at IB, but Lean won't update or cancel it nor process its fills."));
+            }
+            else if (TryConvertOrder(ibOrder.Tif, ibOrder.GoodTillDate, ibOrder.OrderId, ibOrder.AuxPrice, orderType, quantity,
                 ibOrder.LmtPrice, ibOrder.TrailStopPrice, ibOrder.TrailingPercent, contract, null, orderState, ConvertOrderProperties(ibOrder),
                 out var leanOrder))
             {
@@ -3622,8 +3635,8 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
         }
 
         /// <summary>
-        /// Converts an IB open order into Lean order properties: its account group or managed account
-        /// and its outside regular trading hours flag
+        /// Converts an IB open order into Lean order properties: its account group or managed account,
+        /// its outside regular trading hours flag and its IB algo
         /// </summary>
         private InteractiveBrokersOrderProperties ConvertOrderProperties(IBApi.Order ibOrder)
         {
@@ -3649,6 +3662,16 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
                 {
                     // order for a single managed account
                     orderProperties.Account = ibOrder.Account;
+                }
+
+                if (!string.IsNullOrWhiteSpace(ibOrder.AlgoStrategy))
+                {
+                    orderProperties.AlgoStrategy = ibOrder.AlgoStrategy;
+                    orderProperties.AlgoParameters = new();
+                    foreach (var parameter in ibOrder.AlgoParams ?? new())
+                    {
+                        orderProperties.AlgoParameters[parameter.Tag] = parameter.Value;
+                    }
                 }
 
                 return orderProperties;
@@ -4076,28 +4099,26 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
         }
 
         /// <summary>
-        /// Maps OrderType enum
+        /// Maps the IB order type to the Lean one
         /// </summary>
-        private static OrderType ConvertOrderType(IBApi.Order order)
+        /// <returns>False if Lean has no such order type</returns>
+        private static bool TryConvertOrderType(IBApi.Order order, out OrderType orderType)
         {
             switch (order.OrderType)
             {
-                case IB.OrderType.Limit: return OrderType.Limit;
-                case IB.OrderType.Stop: return OrderType.StopMarket;
-                case IB.OrderType.StopLimit: return OrderType.StopLimit;
-                case IB.OrderType.TrailingStop: return OrderType.TrailingStop;
-                case IB.OrderType.LimitIfTouched: return OrderType.LimitIfTouched;
-                case IB.OrderType.MarketOnClose: return OrderType.MarketOnClose;
-
+                case IB.OrderType.Limit: orderType = OrderType.Limit; return true;
+                case IB.OrderType.Stop: orderType = OrderType.StopMarket; return true;
+                case IB.OrderType.StopLimit: orderType = OrderType.StopLimit; return true;
+                case IB.OrderType.TrailingStop: orderType = OrderType.TrailingStop; return true;
+                case IB.OrderType.LimitIfTouched: orderType = OrderType.LimitIfTouched; return true;
+                case IB.OrderType.MarketOnClose: orderType = OrderType.MarketOnClose; return true;
                 case IB.OrderType.Market:
-                    if (order.Tif == IB.TimeInForce.MarketOnOpen)
-                    {
-                        return OrderType.MarketOnOpen;
-                    }
-                    return OrderType.Market;
+                    orderType = order.Tif == IB.TimeInForce.MarketOnOpen ? OrderType.MarketOnOpen : OrderType.Market;
+                    return true;
 
                 default:
-                    throw new ArgumentException(order.OrderType, "order.OrderType");
+                    orderType = default;
+                    return false;
             }
         }
 

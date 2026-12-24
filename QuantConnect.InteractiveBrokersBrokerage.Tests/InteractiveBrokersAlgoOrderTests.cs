@@ -1,0 +1,153 @@
+/*
+ * QUANTCONNECT.COM - Democratizing Finance, Empowering Individuals.
+ * Lean Algorithmic Trading Engine v2.0. Copyright 2014 QuantConnect Corporation.
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+*/
+
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Reflection;
+using IBApi;
+using NUnit.Framework;
+using QuantConnect.Algorithm;
+using QuantConnect.Brokerages;
+using QuantConnect.Brokerages.InteractiveBrokers;
+using QuantConnect.Interfaces;
+using QuantConnect.Orders;
+using QuantConnect.Util;
+using IB = QuantConnect.Brokerages.InteractiveBrokers.Client;
+using Order = QuantConnect.Orders.Order;
+
+namespace QuantConnect.Tests.Brokerages.InteractiveBrokers
+{
+    /// <summary>
+    /// Offline tests for the orders worked by an IB algo, and for the open orders found at IB when an algorithm starts
+    /// </summary>
+    [TestFixture]
+    public class InteractiveBrokersAlgoOrderTests
+    {
+        private const BindingFlags Private = BindingFlags.Instance | BindingFlags.NonPublic;
+
+        private static readonly Contract Spy = new() { Symbol = "SPY", SecType = IB.SecurityType.Stock, Exchange = "SMART", Currency = "USD" };
+
+        [TestCase(OrderType.Market, "MKT")]
+        [TestCase(OrderType.Limit, "LMT")]
+        public void AlgoIsSentAndSurvivesARestart(OrderType orderType, string expectedIbOrderType)
+        {
+            var brokerage = CreateBrokerage();
+            var properties = new InteractiveBrokersOrderProperties
+            {
+                TimeInForce = TimeInForce.Day,
+                AlgoStrategy = "Vwap",
+                AlgoParameters = new() { ["maxPctVol"] = "0.1", ["noTakeLiq"] = "1" }
+            };
+
+            var ibOrder = ToIb(brokerage, CreateOrder(orderType, properties));
+
+            Assert.AreEqual(expectedIbOrderType, ibOrder.OrderType);
+            Assert.AreEqual("DAY", ibOrder.Tif);
+            Assert.AreEqual("Vwap", ibOrder.AlgoStrategy);
+            CollectionAssert.AreEqual(new[] { "maxPctVol=0.1", "noTakeLiq=1" }, ibOrder.AlgoParams.Select(x => $"{x.Tag}={x.Value}"));
+
+            // a restart: the order is rebuilt from what IB reports. An update sends the whole order again, so it has to keep the algo
+            var rebuilt = ToLean(brokerage, ibOrder).Single();
+            Assert.AreEqual(orderType, rebuilt.Type);
+            var update = ToIb(brokerage, rebuilt);
+            Assert.AreEqual("DAY", update.Tif);
+            Assert.AreEqual("Vwap", update.AlgoStrategy);
+            CollectionAssert.AreEqual(new[] { "maxPctVol=0.1", "noTakeLiq=1" }, update.AlgoParams.Select(x => $"{x.Tag}={x.Value}"));
+        }
+
+        [Test]
+        public void OrdersWithoutAnAlgoAreNotAffected()
+        {
+            var brokerage = CreateBrokerage();
+            foreach (var properties in new OrderProperties[] { new InteractiveBrokersOrderProperties(), new OrderProperties() })
+            {
+                var ibOrder = ToIb(brokerage, CreateOrder(OrderType.Limit, properties));
+                Assert.IsTrue(string.IsNullOrEmpty(ibOrder.AlgoStrategy));
+                Assert.IsTrue(ibOrder.AlgoParams.IsNullOrEmpty());
+
+                var rebuilt = (InteractiveBrokersOrderProperties)ToLean(brokerage, ibOrder).Single().Properties;
+                Assert.IsNull(rebuilt.AlgoStrategy);
+                Assert.IsNull(rebuilt.AlgoParameters);
+            }
+        }
+
+        [Test]
+        public void AlgoWithoutParameters()
+        {
+            var properties = new InteractiveBrokersOrderProperties { AlgoStrategy = "Adaptive", TimeInForce = TimeInForce.Day };
+            var ibOrder = ToIb(CreateBrokerage(), CreateOrder(OrderType.Market, properties));
+
+            Assert.AreEqual("Adaptive", ibOrder.AlgoStrategy);
+            Assert.AreEqual(0, ibOrder.AlgoParams.Count);
+        }
+
+        [TestCase("MIDPRICE")]
+        [TestCase("TRAIL LIMIT")]
+        [TestCase("MIT")]
+        [TestCase("REL")]
+        public void UnsupportedOpenOrderIsIgnoredWithAWarning(string ibOrderType)
+        {
+            var brokerage = CreateBrokerage();
+            var messages = new List<BrokerageMessageEvent>();
+            brokerage.Message += (_, message) => messages.Add(message);
+
+            var orders = ToLean(brokerage, new IBApi.Order { OrderId = 7, Action = "BUY", TotalQuantity = 5, OrderType = ibOrderType, Tif = "DAY" });
+
+            Assert.AreEqual(0, orders.Count);
+            Assert.AreEqual(1, messages.Count);
+            Assert.AreEqual(BrokerageMessageType.Warning, messages[0].Type);
+            StringAssert.Contains("BUY 5 SPY", messages[0].Message);
+            StringAssert.Contains($"'{ibOrderType}'", messages[0].Message);
+        }
+
+        private static Order CreateOrder(OrderType orderType, OrderProperties properties)
+        {
+            return orderType == OrderType.Market
+                ? new MarketOrder(Symbols.SPY, 10, new DateTime(2026, 12, 24, 15, 0, 0), properties: properties)
+                : new LimitOrder(Symbols.SPY, 10, 100m, new DateTime(2026, 12, 24, 15, 0, 0), properties: properties);
+        }
+
+        private static IBApi.Order ToIb(InteractiveBrokersBrokerage brokerage, Order order)
+        {
+            return (IBApi.Order)typeof(InteractiveBrokersBrokerage)
+                .GetMethod("ConvertOrder", Private, null, new[] { typeof(List<Order>), typeof(Contract), typeof(int) }, null)
+                .Invoke(brokerage, new object[] { new List<Order> { order }, Spy, 1 });
+        }
+
+        private static List<Order> ToLean(InteractiveBrokersBrokerage brokerage, IBApi.Order ibOrder)
+        {
+            return (List<Order>)typeof(InteractiveBrokersBrokerage)
+                .GetMethod("ConvertOrders", Private, null, new[] { typeof(IBApi.Order), typeof(Contract), typeof(OrderState) }, null)
+                .Invoke(brokerage, new object[] { ibOrder, Spy, new OrderState { Status = IB.OrderStatus.Submitted } });
+        }
+
+        /// <summary>
+        /// A brokerage with just enough state to convert orders without a connection to IB
+        /// </summary>
+        private static InteractiveBrokersBrokerage CreateBrokerage()
+        {
+            var brokerage = new InteractiveBrokersBrokerage();
+            void Set(string field, object value) => typeof(InteractiveBrokersBrokerage).GetField(field, Private).SetValue(brokerage, value);
+            Set("_account", "DU1234567");
+            Set("_agentDescription", IB.AgentDescription.Individual);
+            Set("_algorithm", new QCAlgorithm());
+            Set("_symbolMapper", new InteractiveBrokersSymbolMapper(Composer.Instance.GetPart<IMapFileProvider>()));
+            brokerage._contractSpecificationService = new IB.ContractSpecificationService(
+                (contract, ticker, failIfNotFound) => new ContractDetails { Contract = contract, MinTick = 0.01 });
+            return brokerage;
+        }
+    }
+}
