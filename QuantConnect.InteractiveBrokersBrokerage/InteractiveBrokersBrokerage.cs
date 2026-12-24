@@ -1726,7 +1726,9 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
                 }
             }
 
-            if (TryAvoidMarketOnOpenBoundaryRejection(order.Symbol, order.Type, GetRealTimeTickTime(order.Symbol), out var delay))
+            // for IB limit and market on open orders are the same thing: orders with the OPG time in force
+            var isOnOpenOrder = order.Type == OrderType.MarketOnOpen || order.TimeInForce is OnOpenTimeInForce;
+            if (TryAvoidMarketOnOpenBoundaryRejection(order.Symbol, isOnOpenOrder ? OrderType.MarketOnOpen : order.Type, GetRealTimeTickTime(order.Symbol), out var delay))
             {
                 _cancellationTokenSource.Token.WaitHandle.WaitOne(delay);
             }
@@ -1808,7 +1810,7 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
 
                 if (orderSubmittedEvent != null)
                 {
-                    var noSubmissionOrderTypes = _noSubmissionOrderTypes.Contains(order.Type);
+                    var noSubmissionOrderTypes = isOnOpenOrder || _noSubmissionOrderTypes.Contains(order.Type);
                     if (!orderSubmittedEvent.Wait(noSubmissionOrderTypes ? _noSubmissionOrdersResponseTimeout : _responseTimeout))
                     {
                         if (noSubmissionOrderTypes)
@@ -3864,7 +3866,10 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
             }
 
             order.BrokerId.Add(ibOrderId.ToStringInvariant());
-            order.Properties.TimeInForce = ConvertTimeInForce(timeInForce, goodTillDate);
+            // else an update after a restart would turn a limit on open order into a good til canceled one
+            order.Properties.TimeInForce = orderType == OrderType.Limit && timeInForce == IB.TimeInForce.MarketOnOpen
+                ? TimeInForce.OnOpen
+                : ConvertTimeInForce(timeInForce, goodTillDate);
             order.Status = ConvertOrderStatus(orderState.Status);
 
             return order;
@@ -4083,7 +4088,8 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
         /// </summary>
         internal bool GetOutsideRegularTradingHours(OrderType orderType, InteractiveBrokersOrderProperties orderProperties)
         {
-            if (orderProperties?.OutsideRegularTradingHours != true)
+            // the opening auction is part of the regular session
+            if (orderProperties?.OutsideRegularTradingHours != true || orderProperties.TimeInForce is OnOpenTimeInForce)
             {
                 return false;
             }
@@ -4177,7 +4183,7 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
         /// </summary>
         private static string ConvertTimeInForce(Order order)
         {
-            if (order.Type == OrderType.MarketOnOpen)
+            if (order.Type == OrderType.MarketOnOpen || order.TimeInForce is OnOpenTimeInForce)
             {
                 return IB.TimeInForce.MarketOnOpen;
             }

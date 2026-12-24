@@ -31,7 +31,7 @@ using Order = QuantConnect.Orders.Order;
 namespace QuantConnect.Tests.Brokerages.InteractiveBrokers
 {
     /// <summary>
-    /// Offline tests for the orders worked by an IB algo, and for the open orders found at IB when an algorithm starts
+    /// Offline tests for the orders worked by an IB algo, limit on open orders, and the open orders found at IB when an algorithm starts
     /// </summary>
     [TestFixture]
     public class InteractiveBrokersAlgoOrderTests
@@ -66,6 +66,40 @@ namespace QuantConnect.Tests.Brokerages.InteractiveBrokers
             Assert.AreEqual("DAY", update.Tif);
             Assert.AreEqual("Vwap", update.AlgoStrategy);
             CollectionAssert.AreEqual(new[] { "maxPctVol=0.1", "noTakeLiq=1" }, update.AlgoParams.Select(x => $"{x.Tag}={x.Value}"));
+        }
+
+        [Test]
+        public void LimitOnOpenIsSentAndSurvivesARestart()
+        {
+            var brokerage = CreateBrokerage();
+            var properties = new InteractiveBrokersOrderProperties { TimeInForce = TimeInForce.OnOpen, OutsideRegularTradingHours = true };
+
+            var ibOrder = ToIb(brokerage, CreateOrder(OrderType.Limit, properties));
+
+            Assert.AreEqual("LMT", ibOrder.OrderType);
+            Assert.AreEqual("OPG", ibOrder.Tif);
+            Assert.AreEqual(100d, ibOrder.LmtPrice);
+            // the opening auction is part of the regular session
+            Assert.IsFalse(ibOrder.OutsideRth);
+
+            // a restart, or an order placed in TWS: an update sends the whole order again and must not make it good til canceled
+            var rebuilt = ToLean(brokerage, ibOrder).Single();
+            Assert.AreEqual(OrderType.Limit, rebuilt.Type);
+            Assert.AreEqual(TimeInForce.OnOpen, rebuilt.TimeInForce);
+            Assert.AreEqual("OPG", ToIb(brokerage, rebuilt).Tif);
+        }
+
+        [Test]
+        public void MarketOnOpenIsNotAffected()
+        {
+            var brokerage = CreateBrokerage();
+            var ibOrder = ToIb(brokerage, new MarketOnOpenOrder(Symbols.SPY, 10, new DateTime(2026, 12, 24, 15, 0, 0)));
+            Assert.AreEqual("MKT", ibOrder.OrderType);
+            Assert.AreEqual("OPG", ibOrder.Tif);
+
+            var rebuilt = ToLean(brokerage, ibOrder).Single();
+            Assert.AreEqual(OrderType.MarketOnOpen, rebuilt.Type);
+            Assert.AreEqual(TimeInForce.GoodTilCanceled, rebuilt.TimeInForce);
         }
 
         [Test]
