@@ -31,7 +31,7 @@ using Order = QuantConnect.Orders.Order;
 namespace QuantConnect.Tests.Brokerages.InteractiveBrokers
 {
     /// <summary>
-    /// Offline tests for the orders worked by an IB algo, limit on open orders, and the open orders found at IB when an algorithm starts
+    /// Offline tests for the orders worked by an IB algo, limit on open and on close orders, and the open orders found at IB when an algorithm starts
     /// </summary>
     [TestFixture]
     public class InteractiveBrokersAlgoOrderTests
@@ -100,6 +100,44 @@ namespace QuantConnect.Tests.Brokerages.InteractiveBrokers
             var rebuilt = ToLean(brokerage, ibOrder).Single();
             Assert.AreEqual(OrderType.MarketOnOpen, rebuilt.Type);
             Assert.AreEqual(TimeInForce.GoodTilCanceled, rebuilt.TimeInForce);
+        }
+
+        [Test]
+        public void LimitOnCloseIsSentAndSurvivesARestart()
+        {
+            var brokerage = CreateBrokerage();
+            var properties = new InteractiveBrokersOrderProperties { TimeInForce = TimeInForce.OnClose, OutsideRegularTradingHours = true };
+
+            var ibOrder = ToIb(brokerage, CreateOrder(OrderType.Limit, properties));
+
+            // unlike on open orders it's an order type, and IB only accepts it with the day time in force
+            Assert.AreEqual("LOC", ibOrder.OrderType);
+            Assert.AreEqual("DAY", ibOrder.Tif);
+            Assert.AreEqual(100d, ibOrder.LmtPrice);
+            // the closing auction is part of the regular session
+            Assert.IsFalse(ibOrder.OutsideRth);
+
+            // a restart, or an order placed in TWS: an update sends the whole order again and must not make it a day limit order
+            var rebuilt = ToLean(brokerage, ibOrder).Single();
+            Assert.AreEqual(OrderType.Limit, rebuilt.Type);
+            Assert.AreEqual(100m, ((LimitOrder)rebuilt).LimitPrice);
+            Assert.AreEqual(TimeInForce.OnClose, rebuilt.TimeInForce);
+            var update = ToIb(brokerage, rebuilt);
+            Assert.AreEqual("LOC", update.OrderType);
+            Assert.AreEqual("DAY", update.Tif);
+        }
+
+        [Test]
+        public void MarketOnCloseIsNotAffected()
+        {
+            var brokerage = CreateBrokerage();
+            var ibOrder = ToIb(brokerage, new MarketOnCloseOrder(Symbols.SPY, 10, new DateTime(2026, 12, 24, 15, 0, 0)));
+            Assert.AreEqual("MOC", ibOrder.OrderType);
+            Assert.AreEqual("DAY", ibOrder.Tif);
+
+            var rebuilt = ToLean(brokerage, ibOrder).Single();
+            Assert.AreEqual(OrderType.MarketOnClose, rebuilt.Type);
+            Assert.AreEqual(TimeInForce.Day, rebuilt.TimeInForce);
         }
 
         [Test]

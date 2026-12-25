@@ -1810,7 +1810,7 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
 
                 if (orderSubmittedEvent != null)
                 {
-                    var noSubmissionOrderTypes = isOnOpenOrder || _noSubmissionOrderTypes.Contains(order.Type);
+                    var noSubmissionOrderTypes = isOnOpenOrder || order.TimeInForce is OnCloseTimeInForce || _noSubmissionOrderTypes.Contains(order.Type);
                     if (!orderSubmittedEvent.Wait(noSubmissionOrderTypes ? _noSubmissionOrdersResponseTimeout : _responseTimeout))
                     {
                         if (noSubmissionOrderTypes)
@@ -3397,7 +3397,8 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
                 Account = _account,
                 Action = ConvertOrderDirection(direction),
                 TotalQuantity = (int)Math.Abs(quantity),
-                OrderType = ConvertOrderType(order.Type),
+                // for IB, unlike on open orders, a limit on close order is another order type
+                OrderType = order.Type == OrderType.Limit && order.TimeInForce is OnCloseTimeInForce ? IB.OrderType.LimitOnClose : ConvertOrderType(order.Type),
                 AllOrNone = false,
                 Tif = ConvertTimeInForce(order),
                 Transmit = true,
@@ -3630,6 +3631,10 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
                 ibOrder.LmtPrice, ibOrder.TrailStopPrice, ibOrder.TrailingPercent, contract, null, orderState, ConvertOrderProperties(ibOrder),
                 out var leanOrder))
             {
+                if (ibOrder.OrderType == IB.OrderType.LimitOnClose)
+                {
+                    leanOrder.Properties.TimeInForce = TimeInForce.OnClose;
+                }
                 result.Add(leanOrder);
             }
 
@@ -4088,8 +4093,8 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
         /// </summary>
         internal bool GetOutsideRegularTradingHours(OrderType orderType, InteractiveBrokersOrderProperties orderProperties)
         {
-            // the opening auction is part of the regular session
-            if (orderProperties?.OutsideRegularTradingHours != true || orderProperties.TimeInForce is OnOpenTimeInForce)
+            // the opening and closing auctions are part of the regular session
+            if (orderProperties?.OutsideRegularTradingHours != true || orderProperties.TimeInForce is OnOpenTimeInForce or OnCloseTimeInForce)
             {
                 return false;
             }
@@ -4112,7 +4117,10 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
         {
             switch (order.OrderType)
             {
-                case IB.OrderType.Limit: orderType = OrderType.Limit; return true;
+                case IB.OrderType.Limit:
+                case IB.OrderType.LimitOnClose:
+                    orderType = OrderType.Limit;
+                    return true;
                 case IB.OrderType.Stop: orderType = OrderType.StopMarket; return true;
                 case IB.OrderType.StopLimit: orderType = OrderType.StopLimit; return true;
                 case IB.OrderType.TrailingStop: orderType = OrderType.TrailingStop; return true;
@@ -4187,7 +4195,7 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
             {
                 return IB.TimeInForce.MarketOnOpen;
             }
-            if (order.Type == OrderType.MarketOnClose)
+            if (order.Type == OrderType.MarketOnClose || order.TimeInForce is OnCloseTimeInForce)
             {
                 return IB.TimeInForce.Day;
             }
