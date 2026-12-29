@@ -31,7 +31,7 @@ using Order = QuantConnect.Orders.Order;
 namespace QuantConnect.Tests.Brokerages.InteractiveBrokers
 {
     /// <summary>
-    /// Offline tests for the orders worked by an IB algo, limit on open and on close orders, and the open orders found at IB when an algorithm starts
+    /// Offline tests for the orders worked by an IB algo, limit on open, limit on close and MidPrice orders, and the open orders found at IB when an algorithm starts
     /// </summary>
     [TestFixture]
     public class InteractiveBrokersAlgoOrderTests
@@ -141,6 +141,47 @@ namespace QuantConnect.Tests.Brokerages.InteractiveBrokers
         }
 
         [Test]
+        public void MidPriceIsSentAndSurvivesARestart()
+        {
+            var brokerage = CreateBrokerage();
+            foreach (var (timeInForce, expectedTif) in new[] { (TimeInForce.Day, "DAY"), (TimeInForce.GoodTilCanceled, "GTC") })
+            {
+                var ibOrder = ToIb(brokerage, CreateOrder(OrderType.Limit, new InteractiveBrokersOrderProperties { TimeInForce = timeInForce, MidPrice = true }));
+
+                Assert.AreEqual("MIDPRICE", ibOrder.OrderType);
+                Assert.AreEqual(expectedTif, ibOrder.Tif);
+                // the price cap
+                Assert.AreEqual(100d, ibOrder.LmtPrice);
+                Assert.IsFalse(ibOrder.OutsideRth);
+
+                // a restart, or an order placed in TWS: an update sends the whole order again and must not make it a plain limit order at the cap
+                var rebuilt = ToLean(brokerage, ibOrder).Single();
+                Assert.AreEqual(OrderType.Limit, rebuilt.Type);
+                Assert.AreEqual(100m, ((LimitOrder)rebuilt).LimitPrice);
+                Assert.IsTrue(((InteractiveBrokersOrderProperties)rebuilt.Properties).MidPrice);
+                var update = ToIb(brokerage, rebuilt);
+                Assert.AreEqual("MIDPRICE", update.OrderType);
+                Assert.AreEqual(expectedTif, update.Tif);
+                Assert.AreEqual(100d, update.LmtPrice);
+            }
+        }
+
+        [TestCase(0d)]
+        [TestCase(double.MaxValue)]
+        public void MidPriceWithoutAPriceCapIsIgnoredWithAWarning(double limitPrice)
+        {
+            var brokerage = CreateBrokerage();
+            var messages = new List<BrokerageMessageEvent>();
+            brokerage.Message += (_, message) => messages.Add(message);
+
+            var orders = ToLean(brokerage, new IBApi.Order { OrderId = 7, Action = "BUY", TotalQuantity = 5, OrderType = "MIDPRICE", LmtPrice = limitPrice, Tif = "DAY" });
+
+            Assert.AreEqual(0, orders.Count);
+            Assert.AreEqual(1, messages.Count);
+            StringAssert.Contains("'MIDPRICE'", messages[0].Message);
+        }
+
+        [Test]
         public void OrdersWithoutAnAlgoAreNotAffected()
         {
             var brokerage = CreateBrokerage();
@@ -153,6 +194,7 @@ namespace QuantConnect.Tests.Brokerages.InteractiveBrokers
                 var rebuilt = (InteractiveBrokersOrderProperties)ToLean(brokerage, ibOrder).Single().Properties;
                 Assert.IsNull(rebuilt.AlgoStrategy);
                 Assert.IsNull(rebuilt.AlgoParameters);
+                Assert.IsFalse(rebuilt.MidPrice);
             }
         }
 
@@ -166,7 +208,6 @@ namespace QuantConnect.Tests.Brokerages.InteractiveBrokers
             Assert.AreEqual(0, ibOrder.AlgoParams.Count);
         }
 
-        [TestCase("MIDPRICE")]
         [TestCase("TRAIL LIMIT")]
         [TestCase("MIT")]
         [TestCase("REL")]

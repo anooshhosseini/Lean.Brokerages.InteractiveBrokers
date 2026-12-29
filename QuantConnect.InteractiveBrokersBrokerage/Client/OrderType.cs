@@ -45,6 +45,12 @@ namespace QuantConnect.Brokerages.InteractiveBrokers.Client
         public const string LimitOnClose = "LOC";
 
         /// <summary>
+        /// A MidPrice order splits the difference between the bid and ask prices, and fills at the midpoint of the NBBO or better. Its limit price is an optional price cap.
+        /// Smart routed US stocks
+        /// </summary>
+        public const string MidPrice = "MIDPRICE";
+
+        /// <summary>
         /// An order that is pegged to buy on the best offer and sell on the best bid.
         /// Your order is pegged to buy on the best offer and sell on the best bid. You can also use an offset amount which is subtracted from the best offer for a buy order, and added to the best bid for a sell order.
         /// Stocks

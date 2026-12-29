@@ -3397,8 +3397,7 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
                 Account = _account,
                 Action = ConvertOrderDirection(direction),
                 TotalQuantity = (int)Math.Abs(quantity),
-                // for IB, unlike on open orders, a limit on close order is another order type
-                OrderType = order.Type == OrderType.Limit && order.TimeInForce is OnCloseTimeInForce ? IB.OrderType.LimitOnClose : ConvertOrderType(order.Type),
+                OrderType = ConvertOrderType(order),
                 AllOrNone = false,
                 Tif = ConvertTimeInForce(order),
                 Transmit = true,
@@ -3643,13 +3642,17 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
 
         /// <summary>
         /// Converts an IB open order into Lean order properties: its account group or managed account,
-        /// its outside regular trading hours flag and its IB algo
+        /// its outside regular trading hours flag, its IB algo and whether it's a MidPrice order
         /// </summary>
         private InteractiveBrokersOrderProperties ConvertOrderProperties(IBApi.Order ibOrder)
         {
             try
             {
-                var orderProperties = new InteractiveBrokersOrderProperties { OutsideRegularTradingHours = ibOrder.OutsideRth };
+                var orderProperties = new InteractiveBrokersOrderProperties
+                {
+                    OutsideRegularTradingHours = ibOrder.OutsideRth,
+                    MidPrice = ibOrder.OrderType == IB.OrderType.MidPrice
+                };
 
                 if (!string.IsNullOrWhiteSpace(ibOrder.FaGroup))
                 {
@@ -4087,6 +4090,26 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
         }
 
         /// <summary>
+        /// Maps the order to its IB order type. For IB a limit on close order, unlike a limit on open one, and a MidPrice order are not limit orders
+        /// </summary>
+        private static string ConvertOrderType(Order order)
+        {
+            if (order.Type == OrderType.Limit)
+            {
+                if (order.TimeInForce is OnCloseTimeInForce)
+                {
+                    return IB.OrderType.LimitOnClose;
+                }
+                if (order.Properties is InteractiveBrokersOrderProperties { MidPrice: true })
+                {
+                    return IB.OrderType.MidPrice;
+                }
+            }
+
+            return ConvertOrderType(order.Type);
+        }
+
+        /// <summary>
         /// Resolves the outside-RTH flag to send to IB, and emits a one-shot warning when the
         /// user requested the flag on a combo order. IB server-side ignores the flag on combo
         /// (BAG) orders (returns warning 2109), so we don't propagate it and tell the user once.
@@ -4119,6 +4142,8 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
             {
                 case IB.OrderType.Limit:
                 case IB.OrderType.LimitOnClose:
+                // without a price cap there is no limit price to give the Lean order
+                case IB.OrderType.MidPrice when order.LmtPrice is > 0 and < double.MaxValue:
                     orderType = OrderType.Limit;
                     return true;
                 case IB.OrderType.Stop: orderType = OrderType.StopMarket; return true;
