@@ -213,6 +213,10 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
         // tracks executions before commission reports, map: execId -> execution
         private readonly ConcurrentDictionary<string, IB.ExecutionDetailsEventArgs> _orderExecutions = new ConcurrentDictionary<string, IB.ExecutionDetailsEventArgs>();
 
+        // immediate or cancel orders IB canceled after a partial fill we don't have yet, map: order id -> the cancel event and the quantity IB filled
+        private readonly ConcurrentDictionary<int, (OrderEvent Event, int Filled)> _cancelsWaitingForFills = new();
+        private readonly TimeSpan _cancelWaitingForFillsTimeout = TimeSpan.FromSeconds(10);
+
         // tracks commission reports before executions, map: execId -> commission report
         private readonly ConcurrentDictionary<string, CommissionAndFeesReport> _commissionReports = new ConcurrentDictionary<string, CommissionAndFeesReport>();
 
@@ -2823,10 +2827,14 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
                         }
                         else if (!TryUpdateStopLimitTriggered(order, update.Status))
                         {
-                            orderEvents.Add(new OrderEvent(order, DateTime.UtcNow, OrderFee.Zero, "Interactive Brokers Order Event")
+                            var orderEvent = new OrderEvent(order, DateTime.UtcNow, OrderFee.Zero, "Interactive Brokers Order Event")
                             {
                                 Status = isUpdate ? OrderStatus.UpdateSubmitted : status
-                            });
+                            };
+                            if (!TryHoldCancelUntilFilled(order, orderEvent, update.Filled))
+                            {
+                                orderEvents.Add(orderEvent);
+                            }
                         }
                     }
                 }
@@ -2841,6 +2849,54 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
             {
                 Log.Error("InteractiveBrokersBrokerage.HandleOrderStatusUpdates(): " + err);
             }
+        }
+
+        /// <summary>
+        /// An immediate or cancel order can be canceled right after a partial fill, before we get its commission report. The cancel is the last
+        /// event of the order, when the algorithm looks at how much it got, so it has to wait for the fills IB already counted
+        /// </summary>
+        /// <returns>True if the event will be emitted later</returns>
+        private bool TryHoldCancelUntilFilled(Order order, OrderEvent orderEvent, int filled)
+        {
+            if (orderEvent.Status != OrderStatus.Canceled || order.TimeInForce is not ImmediateOrCancelTimeInForce || GetQuantityFilled(order.Id) >= filled)
+            {
+                return false;
+            }
+
+            // IB can send the same status more than once
+            if (_cancelsWaitingForFills.TryAdd(order.Id, (orderEvent, filled)))
+            {
+                Log.Trace($"InteractiveBrokersBrokerage.TryHoldCancelUntilFilled(): order {order.Id} was canceled after filling {filled}, waiting for the fills");
+                Task.Delay(_cancelWaitingForFillsTimeout).ContinueWith(_ => EmitCancelWaitingForFills(order.Id, true));
+            }
+            return true;
+        }
+
+        /// <summary>
+        /// Emits the cancel event which was waiting for the fills of the order, if they are all in or it waited for too long
+        /// </summary>
+        private void EmitCancelWaitingForFills(int orderId, bool timedOut = false)
+        {
+            if (!_cancelsWaitingForFills.TryGetValue(orderId, out var cancel))
+            {
+                return;
+            }
+
+            var quantityFilled = GetQuantityFilled(orderId);
+            if ((quantityFilled >= cancel.Filled || timedOut) && _cancelsWaitingForFills.TryRemove(orderId, out _))
+            {
+                if (quantityFilled < cancel.Filled)
+                {
+                    OnMessage(new BrokerageMessageEvent(BrokerageMessageType.Warning, "CanceledOrderMissingFills",
+                        $"Interactive Brokers canceled order {orderId} after filling {cancel.Filled}, but only the fills for {quantityFilled.ToStringInvariant()} arrived."));
+                }
+                OnOrderEvents(new List<OrderEvent> { cancel.Event });
+            }
+        }
+
+        private decimal GetQuantityFilled(int orderId)
+        {
+            return Math.Abs(_orderProvider.GetOrderTicket(orderId)?.QuantityFilled ?? 0);
         }
 
         /// <summary>
@@ -3283,6 +3339,8 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
             {
                 // fire the order fill events
                 OnOrderEvents(fillEvents);
+
+                EmitCancelWaitingForFills(order.Id);
 
                 // contingent orders: the orders attached to the one which filled are no longer held
                 OnContingentOrdersTriggered(fillEvents, _orderProvider);
@@ -4116,8 +4174,9 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
         /// </summary>
         internal bool GetOutsideRegularTradingHours(OrderType orderType, InteractiveBrokersOrderProperties orderProperties)
         {
-            // the opening and closing auctions are part of the regular session
-            if (orderProperties?.OutsideRegularTradingHours != true || orderProperties.TimeInForce is OnOpenTimeInForce or OnCloseTimeInForce)
+            // the opening and closing auctions are part of the regular session, and IB ignores the flag on immediate or cancel orders (warning 2109)
+            if (orderProperties?.OutsideRegularTradingHours != true
+                || orderProperties.TimeInForce is OnOpenTimeInForce or OnCloseTimeInForce or ImmediateOrCancelTimeInForce)
             {
                 return false;
             }
@@ -4174,11 +4233,11 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
                 case IB.TimeInForce.GoodTillDate:
                     return TimeInForce.GoodTilDate(ParseExpiryDateTime(expiryDateTime));
 
-                //case IB.TimeInForce.FillOrKill:
-                //    return TimeInForce.FillOrKill;
+                case IB.TimeInForce.FillOrKill:
+                    return TimeInForce.FillOrKill;
 
-                //case IB.TimeInForce.ImmediateOrCancel:
-                //    return TimeInForce.ImmediateOrCancel;
+                case IB.TimeInForce.ImmediateOrCancel:
+                    return TimeInForce.ImmediateOrCancel;
 
                 case IB.TimeInForce.MarketOnOpen:
                 case IB.TimeInForce.GoodTillCancel:
@@ -4235,15 +4294,16 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
                 return IB.TimeInForce.GoodTillDate;
             }
 
-            //if (order.TimeInForce is FillOrKillTimeInForce)
-            //{
-            //    return IB.TimeInForce.FillOrKill;
-            //}
+            // first, as it's an immediate or cancel one too
+            if (order.TimeInForce is FillOrKillTimeInForce)
+            {
+                return IB.TimeInForce.FillOrKill;
+            }
 
-            //if (order.TimeInForce is ImmediateOrCancelTimeInForce)
-            //{
-            //    return IB.TimeInForce.ImmediateOrCancel;
-            //}
+            if (order.TimeInForce is ImmediateOrCancelTimeInForce)
+            {
+                return IB.TimeInForce.ImmediateOrCancel;
+            }
 
             return IB.TimeInForce.GoodTillCancel;
         }

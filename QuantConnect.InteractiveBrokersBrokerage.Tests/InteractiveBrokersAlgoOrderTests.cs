@@ -31,7 +31,7 @@ using Order = QuantConnect.Orders.Order;
 namespace QuantConnect.Tests.Brokerages.InteractiveBrokers
 {
     /// <summary>
-    /// Offline tests for the orders worked by an IB algo, limit on open, limit on close and MidPrice orders, and the open orders found at IB when an algorithm starts
+    /// Offline tests for the orders worked by an IB algo, limit on open, limit on close, MidPrice, immediate or cancel and fill or kill orders, and the open orders found at IB when an algorithm starts
     /// </summary>
     [TestFixture]
     public class InteractiveBrokersAlgoOrderTests
@@ -179,6 +179,28 @@ namespace QuantConnect.Tests.Brokerages.InteractiveBrokers
             Assert.AreEqual(0, orders.Count);
             Assert.AreEqual(1, messages.Count);
             StringAssert.Contains("'MIDPRICE'", messages[0].Message);
+        }
+
+        [Test]
+        public void ImmediateOrdersAreSentAndSurviveARestart()
+        {
+            var brokerage = CreateBrokerage();
+            foreach (var (timeInForce, expectedTif, outsideRth) in new[] { (TimeInForce.ImmediateOrCancel, "IOC", false), (TimeInForce.ImmediateOrCancel, "IOC", true), (TimeInForce.FillOrKill, "FOK", true) })
+            {
+                var ibOrder = ToIb(brokerage, CreateOrder(OrderType.Limit, new InteractiveBrokersOrderProperties { TimeInForce = timeInForce, OutsideRegularTradingHours = outsideRth }));
+
+                Assert.AreEqual("LMT", ibOrder.OrderType);
+                Assert.AreEqual(expectedTif, ibOrder.Tif);
+                Assert.AreEqual(100d, ibOrder.LmtPrice);
+                // IB ignores it on them
+                Assert.IsFalse(ibOrder.OutsideRth);
+
+                // an order placed in TWS, or a restart at the wrong moment: it must not become a good til canceled one
+                var rebuilt = ToLean(brokerage, ibOrder).Single();
+                Assert.AreEqual(OrderType.Limit, rebuilt.Type);
+                Assert.AreEqual(timeInForce.GetType(), rebuilt.TimeInForce.GetType());
+                Assert.AreEqual(expectedTif, ToIb(brokerage, rebuilt).Tif);
+            }
         }
 
         [Test]
