@@ -181,6 +181,58 @@ namespace QuantConnect.Tests.Brokerages.InteractiveBrokers
             StringAssert.Contains("'MIDPRICE'", messages[0].Message);
         }
 
+        [TestCase(-10, "SELL")]
+        [TestCase(10, "BUY")]
+        public void TrailingStopLimitIsSentAndSurvivesARestart(int quantity, string expectedAction)
+        {
+            var brokerage = CreateBrokerage();
+            var time = new DateTime(2026, 12, 24, 15, 0, 0);
+            var ibOrder = ToIb(brokerage, new TrailingStopOrder(Symbols.SPY, quantity, 95m, 5m, false, time,
+                properties: new InteractiveBrokersOrderProperties { TimeInForce = TimeInForce.Day, TrailingStopLimitOffset = 0.25m }));
+
+            void AssertOrder(IBApi.Order order)
+            {
+                Assert.AreEqual("TRAIL LIMIT", order.OrderType);
+                Assert.AreEqual(expectedAction, order.Action);
+                Assert.AreEqual("DAY", order.Tif);
+                Assert.AreEqual(95d, order.TrailStopPrice);
+                Assert.AreEqual(5d, order.AuxPrice);
+                Assert.AreEqual(0.25d, order.LmtPriceOffset);
+                // IB accepts only one of each pair
+                Assert.AreEqual(double.MaxValue, order.LmtPrice);
+                Assert.AreEqual(double.MaxValue, order.TrailingPercent);
+            }
+            AssertOrder(ibOrder);
+
+            // IB reports the limit price too, with or without the offset. An update after a restart must not make it a plain trailing stop
+            foreach (var reportsOffset in new[] { true, false })
+            {
+                ibOrder.LmtPrice = quantity < 0 ? 94.75 : 95.25;
+                ibOrder.LmtPriceOffset = reportsOffset ? 0.25 : double.MaxValue;
+                var rebuilt = (TrailingStopOrder)ToLean(brokerage, ibOrder).Single();
+                Assert.AreEqual(quantity, rebuilt.Quantity);
+                Assert.AreEqual(95m, rebuilt.StopPrice);
+                Assert.AreEqual(5m, rebuilt.TrailingAmount);
+                Assert.IsFalse(rebuilt.TrailingAsPercentage);
+                Assert.AreEqual(0.25m, ((InteractiveBrokersOrderProperties)rebuilt.Properties).TrailingStopLimitOffset);
+                AssertOrder(ToIb(brokerage, rebuilt));
+            }
+        }
+
+        [Test]
+        public void TrailingStopWithoutALimitIsNotAffected()
+        {
+            var brokerage = CreateBrokerage();
+            foreach (var properties in new OrderProperties[] { new InteractiveBrokersOrderProperties(), new OrderProperties() })
+            {
+                var ibOrder = ToIb(brokerage, new TrailingStopOrder(Symbols.SPY, -10, 95m, 0.05m, true, new DateTime(2026, 12, 24, 15, 0, 0), properties: properties));
+
+                Assert.AreEqual("TRAIL", ibOrder.OrderType);
+                Assert.AreEqual(double.MaxValue, ibOrder.LmtPriceOffset);
+                Assert.IsNull(((InteractiveBrokersOrderProperties)ToLean(brokerage, ibOrder).Single().Properties).TrailingStopLimitOffset);
+            }
+        }
+
         [Test]
         public void ImmediateOrdersAreSentAndSurviveARestart()
         {

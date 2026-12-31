@@ -3531,6 +3531,11 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
                 {
                     ibOrder.AuxPrice = NormalizePriceToBrokerage(trailingStopOrder.TrailingAmount, contract, order.Symbol);
                 }
+                // IB derives the limit price from it: only one of the two can be set
+                if (orderProperties?.TrailingStopLimitOffset is { } trailingStopLimitOffset)
+                {
+                    ibOrder.LmtPriceOffset = NormalizePriceToBrokerage(trailingStopLimitOffset, contract, order.Symbol);
+                }
             }
             else if (stopMarketOrder != null)
             {
@@ -3691,6 +3696,10 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
                 if (ibOrder.OrderType == IB.OrderType.LimitOnClose)
                 {
                     leanOrder.Properties.TimeInForce = TimeInForce.OnClose;
+                }
+                else if (ibOrder.OrderType == IB.OrderType.TrailingStopLimit && TryGetTrailingStopLimitOffset(ibOrder, out var trailingStopLimitOffset))
+                {
+                    ((InteractiveBrokersOrderProperties)leanOrder.Properties).TrailingStopLimitOffset = NormalizePriceToLean(trailingStopLimitOffset, leanOrder.Symbol);
                 }
                 result.Add(leanOrder);
             }
@@ -4148,7 +4157,8 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
         }
 
         /// <summary>
-        /// Maps the order to its IB order type. For IB a limit on close order, unlike a limit on open one, and a MidPrice order are not limit orders
+        /// Maps the order to its IB order type. For IB a limit on close order, unlike a limit on open one, and a MidPrice order are not limit orders,
+        /// and a trailing stop order with a limit is not a trailing stop order
         /// </summary>
         private static string ConvertOrderType(Order order)
         {
@@ -4163,8 +4173,27 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
                     return IB.OrderType.MidPrice;
                 }
             }
+            else if (order.Type == OrderType.TrailingStop && order.Properties is InteractiveBrokersOrderProperties { TrailingStopLimitOffset: not null })
+            {
+                return IB.OrderType.TrailingStopLimit;
+            }
 
             return ConvertOrderType(order.Type);
+        }
+
+        /// <summary>
+        /// Gets the distance from the stop price to the limit price of an IB trailing stop limit order: below it for a sell, above it for a buy
+        /// </summary>
+        /// <returns>False if IB doesn't report it, or if the limit price is on the other side of the stop price</returns>
+        private static bool TryGetTrailingStopLimitOffset(IBApi.Order order, out double offset)
+        {
+            offset = order.LmtPriceOffset;
+            if (offset == double.MaxValue && order.LmtPrice != double.MaxValue && order.TrailStopPrice != double.MaxValue)
+            {
+                var distance = order.TrailStopPrice - order.LmtPrice;
+                offset = Math.Round(ConvertOrderDirection(order.Action) == OrderDirection.Sell ? distance : -distance, 6);
+            }
+            return offset is >= 0 and < double.MaxValue;
         }
 
         /// <summary>
@@ -4207,7 +4236,10 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
                     return true;
                 case IB.OrderType.Stop: orderType = OrderType.StopMarket; return true;
                 case IB.OrderType.StopLimit: orderType = OrderType.StopLimit; return true;
-                case IB.OrderType.TrailingStop: orderType = OrderType.TrailingStop; return true;
+                case IB.OrderType.TrailingStop:
+                case IB.OrderType.TrailingStopLimit when TryGetTrailingStopLimitOffset(order, out _):
+                    orderType = OrderType.TrailingStop;
+                    return true;
                 case IB.OrderType.LimitIfTouched: orderType = OrderType.LimitIfTouched; return true;
                 case IB.OrderType.MarketOnClose: orderType = OrderType.MarketOnClose; return true;
                 case IB.OrderType.Market:

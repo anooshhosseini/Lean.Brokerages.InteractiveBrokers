@@ -91,7 +91,7 @@ namespace QuantConnect.Brokerages.InteractiveBrokers.Client
         /// A trailing stop limit for a sell order sets the stop price at a fixed amount below the market price and defines a limit price for the sell order. If the market price rises, the stop loss price rises by the increased amount, but if the stock price falls, the stop loss price remains the same. When the order triggers, a limit order is submitted at the price you defined. The reverse is true for a buy trailing stop limit order.
         /// Forex, Futures, Future Options, Options, Stocks, Warrants
         /// </summary>
-        public const string TrailingStopLimit = "TRAILLIMIT";
+        public const string TrailingStopLimit = "TRAIL LIMIT";
 
         /// <summary>
         /// TWS Version 857 introduced volatility trading of options, and a new order type, "VOL." What happens with VOL orders is that the limit price that is sent to the exchange is computed by TWS as a function of a daily or annualized option volatility provided by the user. VOL orders can be placed for any US option that trades on the BOX exchange. VOL orders are eligible for dynamic management, a powerful new functionality wherein TWS can manage options orders in response to specifications set by the user.
