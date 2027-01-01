@@ -3709,7 +3709,7 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
 
         /// <summary>
         /// Converts an IB open order into Lean order properties: its account group or managed account,
-        /// its outside regular trading hours flag, its IB algo and whether it's a MidPrice order
+        /// its outside regular trading hours flag, its IB algo and whether it's a MidPrice or a market if touched order
         /// </summary>
         private InteractiveBrokersOrderProperties ConvertOrderProperties(IBApi.Order ibOrder)
         {
@@ -3718,7 +3718,8 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
                 var orderProperties = new InteractiveBrokersOrderProperties
                 {
                     OutsideRegularTradingHours = ibOrder.OutsideRth,
-                    MidPrice = ibOrder.OrderType == IB.OrderType.MidPrice
+                    MidPrice = ibOrder.OrderType == IB.OrderType.MidPrice,
+                    MarketIfTouched = ibOrder.OrderType == IB.OrderType.MarketIfTouched
                 };
 
                 if (!string.IsNullOrWhiteSpace(ibOrder.FaGroup))
@@ -4158,7 +4159,7 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
 
         /// <summary>
         /// Maps the order to its IB order type. For IB a limit on close order, unlike a limit on open one, and a MidPrice order are not limit orders,
-        /// and a trailing stop order with a limit is not a trailing stop order
+        /// a trailing stop order with a limit is not a trailing stop order, and a market if touched order is not a stop order
         /// </summary>
         private static string ConvertOrderType(Order order)
         {
@@ -4176,6 +4177,10 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
             else if (order.Type == OrderType.TrailingStop && order.Properties is InteractiveBrokersOrderProperties { TrailingStopLimitOffset: not null })
             {
                 return IB.OrderType.TrailingStopLimit;
+            }
+            else if (order.Type == OrderType.StopMarket && order.Properties is InteractiveBrokersOrderProperties { MarketIfTouched: true })
+            {
+                return IB.OrderType.MarketIfTouched;
             }
 
             return ConvertOrderType(order.Type);
@@ -4234,7 +4239,10 @@ namespace QuantConnect.Brokerages.InteractiveBrokers
                 case IB.OrderType.MidPrice when order.LmtPrice is > 0 and < double.MaxValue:
                     orderType = OrderType.Limit;
                     return true;
-                case IB.OrderType.Stop: orderType = OrderType.StopMarket; return true;
+                case IB.OrderType.Stop:
+                case IB.OrderType.MarketIfTouched when order.AuxPrice is > 0 and < double.MaxValue:
+                    orderType = OrderType.StopMarket;
+                    return true;
                 case IB.OrderType.StopLimit: orderType = OrderType.StopLimit; return true;
                 case IB.OrderType.TrailingStop:
                 case IB.OrderType.TrailingStopLimit when TryGetTrailingStopLimitOffset(order, out _):

@@ -219,6 +219,39 @@ namespace QuantConnect.Tests.Brokerages.InteractiveBrokers
             }
         }
 
+        [TestCase(-10, "SELL")]
+        [TestCase(10, "BUY")]
+        public void MarketIfTouchedIsSentAndSurvivesARestart(int quantity, string expectedAction)
+        {
+            var brokerage = CreateBrokerage();
+            foreach (var isMarketIfTouched in new[] { true, false })
+            {
+                foreach (var (timeInForce, expectedTif) in new[] { (TimeInForce.Day, "DAY"), (TimeInForce.GoodTilCanceled, "GTC") })
+                {
+                    Order order = new StopMarketOrder(Symbols.SPY, quantity, 95m, new DateTime(2026, 12, 24, 15, 0, 0),
+                        properties: new InteractiveBrokersOrderProperties { TimeInForce = timeInForce, MarketIfTouched = isMarketIfTouched });
+
+                    // the second time it's the order rebuilt after a restart: an update must not make it a stop order, which would fill right away
+                    for (var i = 0; i < 2; i++)
+                    {
+                        var ibOrder = ToIb(brokerage, order);
+                        Assert.AreEqual(isMarketIfTouched ? "MIT" : "STP", ibOrder.OrderType);
+                        Assert.AreEqual(expectedAction, ibOrder.Action);
+                        Assert.AreEqual(expectedTif, ibOrder.Tif);
+                        Assert.AreEqual(95d, ibOrder.AuxPrice);
+                        Assert.AreEqual(double.MaxValue, ibOrder.LmtPrice);
+                        Assert.IsFalse(ibOrder.OutsideRth);
+
+                        order = ToLean(brokerage, ibOrder).Single();
+                        Assert.AreEqual(OrderType.StopMarket, order.Type);
+                        Assert.AreEqual(quantity, order.Quantity);
+                        Assert.AreEqual(95m, ((StopMarketOrder)order).StopPrice);
+                        Assert.AreEqual(isMarketIfTouched, ((InteractiveBrokersOrderProperties)order.Properties).MarketIfTouched);
+                    }
+                }
+            }
+        }
+
         [Test]
         public void TrailingStopWithoutALimitIsNotAffected()
         {
